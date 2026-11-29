@@ -50,10 +50,13 @@ EVENING_START_HOUR = 12
 # (ค่าอื่น ๆ หรือไม่ตั้ง = auto ตามเวลา)
 FORCED_MODE = os.environ.get("FORECAST_MODE", "auto").strip().lower()
 
-# ช่วงเวลาของภาพที่ใช้วิเคราะห์ = ย้อนหลังจากเวลาที่รันกี่ชั่วโมง
-#   รอบ 06:00 -> ภาพตั้งแต่ 18:00 เมื่อวานถึงเช้านี้
-#   รอบ 18:00 -> ภาพตั้งแต่ 06:00 ถึง 18:00 ของวันนี้
-ANALYSIS_WINDOW_HOURS = 12
+# ช่วงเวลาของภาพที่ใช้วิเคราะห์ (เวลาไทย)
+#   รอบ 06:00 (morning) -> ภาพ 18:01 ของเมื่อวาน ถึง 05:59:59 ของเช้านี้
+#   รอบ 18:00 (evening) -> ภาพ 06:01 ถึง 17:59:59 ของวันนี้
+MORNING_WINDOW_START = datetime.time(18, 1, 0)    # ของเมื่อวาน
+MORNING_WINDOW_END = datetime.time(5, 59, 59)     # ของวันนี้
+EVENING_WINDOW_START = datetime.time(6, 1, 0)     # ของวันนี้
+EVENING_WINDOW_END = datetime.time(17, 59, 59)    # ของวันนี้
 
 # จำกัดจำนวนชุดภาพสูงสุดที่ส่งให้ Gemini ต่อครั้ง
 # (ถ้าเกินจะเลือกกระจายเท่า ๆ กันตลอดช่วงเวลา)
@@ -350,7 +353,42 @@ def parse_filename(filename):
 # GROUP COMPLETE TIMESTAMPS
 # ============================================================
 
-def get_complete_timestamps(files, now_thailand=None):
+def get_analysis_window(mode, now_thailand):
+    """
+    ช่วงเวลา (เวลาไทย) ของภาพที่ใช้วิเคราะห์ในแต่ละโหมด
+      - morning (รัน 06:00): 18:01 เมื่อวาน -> 05:59:59 เช้านี้
+      - evening (รัน 18:00): 06:01 -> 17:59:59 ของวันนี้
+    """
+    today = now_thailand.date()
+
+    if mode == "morning":
+        start_dt = datetime.datetime.combine(
+            today - datetime.timedelta(days=1),
+            MORNING_WINDOW_START,
+            tzinfo=THAILAND_TZ,
+        )
+        end_dt = datetime.datetime.combine(
+            today,
+            MORNING_WINDOW_END,
+            tzinfo=THAILAND_TZ,
+        )
+    else:
+        start_dt = datetime.datetime.combine(
+            today,
+            EVENING_WINDOW_START,
+            tzinfo=THAILAND_TZ,
+        )
+        end_dt = datetime.datetime.combine(
+            today,
+            EVENING_WINDOW_END,
+            tzinfo=THAILAND_TZ,
+        )
+
+    # ไม่เอาภาพที่อยู่ในอนาคต
+    return start_dt, min(end_dt, now_thailand)
+
+
+def get_complete_timestamps(files, now_thailand=None, mode=None):
     # B13 (Infrared) และ B08 (Water Vapor) ต้องมีเสมอ
     # B03 / DNC เป็นภาพแสงอาทิตย์ ตอนกลางคืนอาจไม่มี จึงไม่บังคับ
     # (ถ้าไม่มีจะใส่ช่องสีดำแทนตอนสร้าง Montage)
@@ -359,13 +397,11 @@ def get_complete_timestamps(files, now_thailand=None):
     if now_thailand is None:
         now_thailand = datetime.datetime.now(THAILAND_TZ)
 
-    # หน้าต่างเวลา = ย้อนหลัง ANALYSIS_WINDOW_HOURS ชั่วโมงจนถึงตอนนี้
-    # (รอบเช้าจึงข้ามเที่ยงคืนไปใช้ภาพของเมื่อคืนได้)
-    start_dt = now_thailand - datetime.timedelta(
-        hours=ANALYSIS_WINDOW_HOURS
-    )
+    if mode is None:
+        mode = detect_mode(now_thailand)
 
-    effective_end_dt = now_thailand
+    # หน้าต่างเวลาตามโหมด (รอบเช้าข้ามเที่ยงคืนไปใช้ภาพของเมื่อคืน)
+    start_dt, effective_end_dt = get_analysis_window(mode, now_thailand)
     grouped = {}
 
     for file in files:
@@ -600,12 +636,12 @@ def build_intro_prompt(mode, now, total_count, first_dt, last_dt):
         task_text = (
             "งานของคุณในรอบนี้คือ \"พยากรณ์สภาพอากาศตลอดทั้งวันนี้\" "
             "ตั้งแต่เช้า บ่าย เย็น จนถึงค่ำ "
-            "โดยใช้ภาพดาวเทียมตั้งแต่เมื่อคืนจนถึงเช้านี้เป็นหลักฐาน"
+            "โดยใช้ภาพดาวเทียมช่วง 18:01 ของเมื่อวานถึง 05:59 ของเช้านี้ (เวลาประเทศไทย) เป็นหลักฐาน"
         )
     else:
         task_text = (
             "งานของคุณในรอบนี้คือ \"พยากรณ์สภาพอากาศช่วงเช้าของวันพรุ่งนี้\" "
-            "โดยใช้ภาพดาวเทียมของวันนี้ตั้งแต่เช้าจนถึงเย็นเป็นหลักฐาน "
+            "โดยใช้ภาพดาวเทียมของวันนี้ช่วง 06:01 ถึง 17:59 (เวลาประเทศไทย) เป็นหลักฐาน "
             "เพื่อประเมินว่าระบบเมฆจะเปลี่ยนแปลงไปอย่างไรในเช้าวันถัดไป"
         )
 
@@ -637,7 +673,7 @@ def build_instruction_prompt(mode, now, total_count):
         body = f"""
 จากภาพถ่ายดาวเทียมทั้งหมดข้างต้น ({total_count} ชุดเวลา) โปรดวิเคราะห์เปรียบเทียบตามลำดับเวลา แล้วจัดทำรายงานพยากรณ์สภาพอากาศตลอดทั้งวันของวันที่ {today_text} โดยแบ่งเนื้อหาออกเป็น 3 ส่วนดังนี้:
 
-ส่วนที่ 1: สิ่งที่เห็นจากภาพดาวเทียม (ตั้งแต่เมื่อคืนจนถึงเช้านี้)
+ส่วนที่ 1: สิ่งที่เห็นจากภาพดาวเทียม (ภาพตั้งแต่ 18:01 เมื่อวาน ถึง 05:59 เช้านี้)
 - การกระจายตัวของเมฆโดยรวมในประเทศไทยและอ่าวไทย
 - ทิศทางการเคลื่อนที่ของกลุ่มเมฆ การก่อตัวหรือสลายตัวตามลำดับเวลา
 - ระบบเมฆสำคัญที่อาจส่งผลต่อประเทศไทยในวันนี้
@@ -655,9 +691,9 @@ def build_instruction_prompt(mode, now, total_count):
 """
     else:
         body = f"""
-จากภาพถ่ายดาวเทียมทั้งหมดข้างต้น ({total_count} ชุดเวลา) โปรดวิเคราะห์เปรียบเทียบตามลำดับเวลา แล้วจัดทำรายงานพยากรณ์สภาพอากาศช่วงเช้าของวันพรุ่งนี้ (วันที่ {tomorrow_text} ประมาณ 06:00-11:59) โดยแบ่งเนื้อหาออกเป็น 3 ส่วนดังนี้:
+จากภาพถ่ายดาวเทียมทั้งหมดข้างต้น ({total_count} ชุดเวลา) โปรดวิเคราะห์เปรียบเทียบตามลำดับเวลา แล้วจัดทำรายงานพยากรณ์สภาพอากาศช่วงเช้าของวันพรุ่งนี้ (วันที่ {tomorrow_text}) โดยแบ่งเนื้อหาออกเป็น 3 ส่วนดังนี้:
 
-ส่วนที่ 1: สิ่งที่เห็นจากภาพดาวเทียมของวันนี้
+ส่วนที่ 1: สิ่งที่เห็นจากภาพดาวเทียมของวันนี้ (ภาพ 06:01-17:59)
 - ช่วงเช้า: สภาพและการกระจายตัวของเมฆในประเทศไทย
 - ช่วงบ่าย ถึงเย็น: การเปลี่ยนแปลงของกลุ่มเมฆเทียบกับช่วงเช้า และการก่อตัวของเมฆในแนวดิ่ง
 - ทิศทางการเคลื่อนที่ของกลุ่มเมฆและระบบเมฆที่สำคัญ
@@ -743,13 +779,13 @@ def send_to_discord(full_text, mode, now):
 
     if mode == "morning":
         headline = (
-            f"🌅 **พยากรณ์อากาศตลอดทั้งวันที่ {date_text}** "
+            f" **พยากรณ์อากาศตลอดทั้งวันที่ {date_text}** "
             f"(วิเคราะห์จากภาพดาวเทียม Himawari-9 รอบเช้า)"
         )
     else:
         tomorrow_text = (now + datetime.timedelta(days=1)).strftime("%d/%m/%Y")
         headline = (
-            f"🌇 **พยากรณ์อากาศช่วงเช้าวันที่ {tomorrow_text}** "
+            f" **พยากรณ์อากาศช่วงเช้าวันที่ {tomorrow_text}** "
             f"(วิเคราะห์จากภาพดาวเทียม Himawari-9 รอบเย็นของวันที่ {date_text})"
         )
 
@@ -831,14 +867,14 @@ def main():
     # --------------------------------------------------------
     # Complete timestamps in the analysis window
     # --------------------------------------------------------
-    timestamps = get_complete_timestamps(files, now_thailand=now)
+    timestamps = get_complete_timestamps(files, now_thailand=now, mode=mode)
 
     if not timestamps:
-        window_start = now - datetime.timedelta(hours=ANALYSIS_WINDOW_HOURS)
+        window_start, window_end = get_analysis_window(mode, now)
         raise RuntimeError(
             "ไม่พบชุดภาพที่ใช้วิเคราะห์ได้ (ต้องมีอย่างน้อย B13 และ B08) "
             f"ในช่วง {window_start.strftime('%d/%m/%Y %H:%M')} - "
-            f"{now.strftime('%d/%m/%Y %H:%M')} (เวลาไทย)"
+            f"{window_end.strftime('%d/%m/%Y %H:%M')} (เวลาไทย)"
         )
 
     print(f"\nพบชุดภาพสมบูรณ์: {len(timestamps)} timestamps")
