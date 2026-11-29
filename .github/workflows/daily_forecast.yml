@@ -47,6 +47,7 @@ jobs:
       - name: Analyze satellite images and send forecast to Discord
         env:
           PYTHONUTF8: "1"
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           FORECAST_MODE: ${{ github.event.inputs.mode || 'auto' }}
