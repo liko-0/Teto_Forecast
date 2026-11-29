@@ -1,0 +1,57 @@
+name: Daily Weather Forecast
+
+on:
+  schedule:
+    # GitHub cron ใช้เวลา UTC เสมอ  ->  เวลาไทย (UTC+7) = UTC + 7 ชั่วโมง
+    - cron: "0 23 * * *"   # 23:00 UTC = 06:00 น. เวลาไทย (รอบเช้า: พยากรณ์ทั้งวัน)
+    - cron: "0 11 * * *"   # 11:00 UTC = 18:00 น. เวลาไทย (รอบเย็น: พยากรณ์เช้าวันพรุ่งนี้)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "โหมดพยากรณ์ (auto = ตัดสินจากเวลาไทยตอนรัน)"
+        type: choice
+        options:
+          - auto
+          - morning
+          - evening
+        default: auto
+
+concurrency:
+  group: daily-forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45   # เผื่อเวลา retry ของ Gemini
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore Google token
+        env:
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+        run: printf '%s' "$GOOGLE_TOKEN_JSON" > token.json
+
+      - name: Analyze satellite images and send forecast to Discord
+        env:
+          PYTHONUTF8: "1"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          FORECAST_MODE: ${{ github.event.inputs.mode || 'auto' }}
+        run: python daily_forecast.py
+
+      - name: Remove token file
+        if: always()
+        run: rm -f token.json
