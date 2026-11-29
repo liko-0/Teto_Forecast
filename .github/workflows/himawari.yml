@@ -3,7 +3,7 @@ name: Himawari Image Downloader
 on:
   schedule:
     # ทุก 1 ชั่วโมง ตลอด 24 ชั่วโมง (นาทีที่ 0 ของทุกชั่วโมง)
-    - cron: "7 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:   # กดรันเองจากหน้า Actions ได้
 
 # ไม่ให้ run ซ้อนกัน ถ้า run ก่อนหน้ายังไม่จบ
