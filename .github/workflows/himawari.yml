@@ -1,0 +1,45 @@
+name: Himawari Image Downloader
+
+on:
+  schedule:
+    # ทุก 1 ชั่วโมง ตลอด 24 ชั่วโมง (นาทีที่ 0 ของทุกชั่วโมง)
+    - cron: "0 * * * *"
+  workflow_dispatch:   # กดรันเองจากหน้า Actions ได้
+
+# ไม่ให้ run ซ้อนกัน ถ้า run ก่อนหน้ายังไม่จบ
+concurrency:
+  group: himawari
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore Google token
+        env:
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+        run: printf '%s' "$GOOGLE_TOKEN_JSON" > token.json
+
+      - name: Download Himawari images and upload to Drive
+        env:
+          PYTHONUTF8: "1"
+        run: python himawari.py
+
+      - name: Remove token file
+        if: always()
+        run: rm -f token.json
