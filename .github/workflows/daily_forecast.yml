@@ -1,10 +1,8 @@
 name: Daily Weather Forecast
 
 on:
-  schedule:
-    # GitHub cron ใช้เวลา UTC เสมอ  ->  เวลาไทย (UTC+7) = UTC + 7 ชั่วโมง
-    - cron: "0 23 * * *"   # 23:00 UTC = 06:00 น. เวลาไทย (รอบเช้า: พยากรณ์ทั้งวัน)
-    - cron: "0 11 * * *"   # 11:00 UTC = 18:00 น. เวลาไทย (รอบเย็น: พยากรณ์เช้าวันพรุ่งนี้)
+  # ไม่มี schedule ในไฟล์นี้: ตั้งเวลาด้วย cron-job.org (06:00 และ 18:00 เวลาไทย)
+  # แล้วเรียก workflow_dispatch ผ่าน GitHub API
   workflow_dispatch:
     inputs:
       mode:
