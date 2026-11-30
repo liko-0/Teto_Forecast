@@ -1,9 +1,10 @@
 name: Himawari Image Downloader
 
 on:
-  schedule:
-    - cron: "7 * * * *"
-  workflow_dispatch:
+  # ไม่มี schedule ในไฟล์นี้: ตั้งเวลาด้วย cron-job.org (ทุกชั่วโมง นาทีที่ 7 เวลาไทย)
+  # แล้วเรียก workflow_dispatch ผ่าน GitHub API
+  workflow_dispatch:   # กดรันเองจากหน้า Actions ได้
+
 # ไม่ให้ run ซ้อนกัน ถ้า run ก่อนหน้ายังไม่จบ
 concurrency:
   group: himawari
@@ -36,6 +37,7 @@ jobs:
       - name: Download Himawari images and upload to Drive
         env:
           PYTHONUTF8: "1"
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
         run: python himawari.py
 
       - name: Remove token file
