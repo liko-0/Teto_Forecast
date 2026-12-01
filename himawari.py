@@ -11,7 +11,7 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 
 # ============================================================
@@ -20,8 +20,9 @@ from googleapiclient.http import MediaFileUpload
 
 TOKEN_FILE = "token.json"
 
-# Google Drive folder
-FOLDER_ID = "1MfEQ8_b-a1hm-BfocFytSekw-kES5n_Z"
+# Google Drive folder ID: บน GitHub Actions มาจาก Secret ชื่อ DRIVE_FOLDER_ID
+# (ถ้ารันบนเครื่องตัวเอง ให้ตั้ง Environment Variable ชื่อเดียวกัน)
+FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()
 
 # JMA Southeast Asia 1
 JMA_INDEX_URL = (
@@ -40,8 +41,8 @@ IMAGE_TYPES = [
     "DNC"
 ]
 
-# ไม่จำกัดช่วงเวลาอีกต่อไป: GitHub Actions เรียกสคริปต์นี้ทุก 30 นาที
-# ตลอด 24 ชั่วโมง (ดู .github/workflows/himawari.yml)
+# ไม่จำกัดช่วงเวลา: cron-job.org สั่งให้ GitHub Actions รันสคริปต์นี้
+# ทุก 20 นาที ตลอด 24 ชั่วโมง (ดู .github/workflows/himawari.yml)
 
 # ภาพที่ต้องมีเสมอ (Infrared / Water Vapor ใช้ได้ทั้งกลางวันและกลางคืน)
 REQUIRED_TYPES = ["B13", "B08"]
@@ -51,6 +52,20 @@ REQUIRED_TYPES = ["B13", "B08"]
 # และอัปโหลดเท่าที่มี (B13 + B08) แทนการรอให้ครบ 4 ภาพไปเรื่อย ๆ
 OPTIONAL_TYPES = ["B03", "DNC"]
 OPTIONAL_GRACE_MINUTES = 20
+
+# ภาพ B03 / DNC ที่ "ดำ" (เช่นกลางคืน) จะไม่ถูกเก็บลง Drive
+# ตัดสินจากเนื้อภาพ: พิกเซลที่สว่างกว่า BLACK_PIXEL_LEVEL (0-255) ถือว่า "สว่าง"
+# ถ้าพิกเซลสว่างมีไม่เกิน BLACK_MAX_BRIGHT_FRACTION ของภาพ -> ถือว่าเป็นภาพดำ
+# (เผื่อตัวอักษรหรือเส้นเล็ก ๆ บนพื้นดำ ส่วนภาพช่วงรุ่งเช้า/พลบค่ำที่สว่างบางส่วนจะยังถูกเก็บ)
+# ปรับค่าได้ ดูเปอร์เซ็นต์ "bright pixels" ที่สคริปต์แสดงใน log ประกอบ
+BLACK_PIXEL_LEVEL = 24
+BLACK_MAX_BRIGHT_FRACTION = 0.01
+
+# โหมดลบภาพดำที่อยู่ใน Drive อยู่แล้ว (ตั้งด้วย Environment Variable CLEANUP_BLACK)
+#   no      = ทำงานปกติ (ค่าเริ่มต้น)
+#   preview = ตรวจแล้วแสดงรายชื่อภาพดำ ยังไม่ลบ
+#   delete  = ย้ายภาพดำไปถังขยะของ Drive (กู้คืนได้ภายใน 30 วัน)
+CLEANUP_MODE = os.environ.get("CLEANUP_BLACK", "no").strip().lower()
 
 # เวลารอความปลอดภัยให้ JMA มีไฟล์
 SAFETY_DELAY_MINUTES = 2
@@ -253,6 +268,29 @@ def file_exists_on_drive(filename):
 
 
 # ============================================================
+# BLACK IMAGE CHECK
+# ============================================================
+
+def is_mostly_black(image):
+    """
+    คืนค่า (เป็นภาพดำหรือไม่, สัดส่วนพิกเซลที่สว่าง)
+    """
+
+    histogram = image.convert("L").histogram()
+
+    total = sum(histogram)
+
+    if total == 0:
+        return True, 0.0
+
+    bright = sum(histogram[BLACK_PIXEL_LEVEL + 1:])
+
+    fraction = bright / total
+
+    return fraction <= BLACK_MAX_BRIGHT_FRACTION, fraction
+
+
+# ============================================================
 # DOWNLOAD JMA IMAGE AND CONVERT TO PNG
 # ============================================================
 
@@ -289,6 +327,24 @@ def download_and_convert_to_png(
     )
 
     image = image.convert("RGB")
+
+    # B03 / DNC ที่ดำ (เช่นกลางคืน) ไม่มีประโยชน์ -> ไม่เก็บ คืนค่า None
+    if image_type in OPTIONAL_TYPES:
+
+        black, bright_fraction = is_mostly_black(image)
+
+        print(
+            f"{image_type} {hhmm} UTC: "
+            f"bright pixels = {bright_fraction:.2%}"
+        )
+
+        if black:
+
+            print(
+                f"Black image, not saved: {image_type} {hhmm} UTC"
+            )
+
+            return None
 
     filename_png = (
         f"Himawari9_SEA1_"
@@ -414,13 +470,17 @@ def process_latest_images():
 
         try:
 
-            local_path, filename = (
-                download_and_convert_to_png(
-                    image_type,
-                    latest_time,
-                    date_string
-                )
+            result = download_and_convert_to_png(
+                image_type,
+                latest_time,
+                date_string
             )
+
+            # ภาพดำ -> ข้าม ไม่อัปโหลด
+            if result is None:
+                continue
+
+            local_path, filename = result
 
             upload_to_drive(
                 local_path,
@@ -445,6 +505,149 @@ def process_latest_images():
 
 
 # ============================================================
+# CLEAN UP BLACK IMAGES ALREADY ON DRIVE (OPTIONAL)
+# ============================================================
+
+BLACK_CANDIDATE_PATTERN = re.compile(
+    r"^Himawari9_SEA1_\d{8}_\d{4}_(B03|DNC)\.png$"
+)
+
+
+def list_black_candidates():
+
+    query = (
+        f"'{FOLDER_ID}' in parents "
+        f"and mimeType='image/png' "
+        f"and trashed=false"
+    )
+
+    candidates = []
+    page_token = None
+
+    while True:
+
+        response = drive.files().list(
+            q=query,
+            fields="nextPageToken,files(id,name)",
+            pageToken=page_token,
+            pageSize=1000,
+            orderBy="name"
+        ).execute(num_retries=3)
+
+        for file in response.get("files", []):
+            if BLACK_CANDIDATE_PATTERN.match(file.get("name", "")):
+                candidates.append(file)
+
+        page_token = response.get("nextPageToken")
+
+        if not page_token:
+            break
+
+    return candidates
+
+
+def download_drive_image(file_id):
+
+    request = drive.files().get_media(fileId=file_id)
+
+    buffer = BytesIO()
+
+    downloader = MediaIoBaseDownload(buffer, request)
+
+    done = False
+
+    while not done:
+        _, done = downloader.next_chunk(num_retries=3)
+
+    buffer.seek(0)
+
+    with Image.open(buffer) as image:
+        image.load()
+        return image.convert("RGB")
+
+
+def cleanup_black_images():
+
+    delete = CLEANUP_MODE == "delete"
+
+    print("\n======================================")
+    print("Cleaning up black B03/DNC images on Drive")
+    print(
+        "Mode: DELETE (move to Drive trash)"
+        if delete
+        else "Mode: PREVIEW (nothing is deleted)"
+    )
+    print("======================================")
+
+    candidates = list_black_candidates()
+
+    print(f"B03/DNC files to check: {len(candidates)}")
+
+    black_count = 0
+    trashed_count = 0
+    error_count = 0
+
+    for index, file in enumerate(candidates, start=1):
+
+        name = file["name"]
+
+        try:
+
+            image = download_drive_image(file["id"])
+
+            black, bright_fraction = is_mostly_black(image)
+
+            if black:
+
+                black_count += 1
+
+                if delete:
+
+                    drive.files().update(
+                        fileId=file["id"],
+                        body={"trashed": True}
+                    ).execute(num_retries=3)
+
+                    trashed_count += 1
+
+                    print(
+                        f"Moved to trash: {name} "
+                        f"(bright pixels {bright_fraction:.2%})"
+                    )
+
+                else:
+
+                    print(
+                        f"Black (would delete): {name} "
+                        f"(bright pixels {bright_fraction:.2%})"
+                    )
+
+        except Exception as e:
+
+            error_count += 1
+
+            print(f"ERROR {name}: {e}")
+
+        if index % 50 == 0:
+            print(f"... checked {index}/{len(candidates)}")
+
+    print("\n--------------------------------------")
+    print(f"Checked:        {len(candidates)}")
+    print(f"Black images:   {black_count}")
+
+    if delete:
+        print(f"Moved to trash: {trashed_count}")
+    else:
+        print("Nothing deleted (preview mode).")
+        print("Run again with CLEANUP_BLACK=delete to move them to trash.")
+
+    print(f"Errors:         {error_count}")
+    print("--------------------------------------")
+
+    return error_count == 0
+
+
+# ============================================================
 # RUN ONCE
 # ============================================================
 
@@ -454,7 +657,7 @@ if __name__ == "__main__":
     print("==========================================")
     print(" Himawari-9 Image Downloader")
     print(" JMA Southeast Asia 1")
-    print(" One-shot mode (GitHub Actions, every 30 minutes)")
+    print(" One-shot mode (GitHub Actions, every 20 minutes)")
     print("==========================================")
 
     print(
@@ -463,8 +666,17 @@ if __name__ == "__main__":
     )
 
     try:
+        if not FOLDER_ID:
+            raise RuntimeError(
+                "DRIVE_FOLDER_ID is not set (add it as a GitHub Secret)"
+            )
+
         drive = connect_drive()
-        success = process_latest_images()
+
+        if CLEANUP_MODE in ("preview", "delete"):
+            success = cleanup_black_images()
+        else:
+            success = process_latest_images()
     except Exception as e:
         print(f"ERROR: {e}")
         success = False
