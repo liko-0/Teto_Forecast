@@ -21,7 +21,9 @@ from googleapiclient.http import MediaIoBaseDownload
 # CONFIG
 # ============================================================
 
-FOLDER_ID = "1MfEQ8_b-a1hm-BfocFytSekw-kES5n_Z"
+# Google Drive folder ID: บน GitHub Actions มาจาก Secret ชื่อ DRIVE_FOLDER_ID
+# (ถ้ารันบนเครื่องตัวเอง ให้ตั้ง Environment Variable ชื่อเดียวกัน)
+FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "").strip()
 
 # บน GitHub Actions ค่าเหล่านี้มาจาก Repository Secrets
 # (ดู .github/workflows/daily_forecast.yml) ถ้ารันบนเครื่องตัวเอง
@@ -57,6 +59,13 @@ MORNING_WINDOW_START = datetime.time(18, 1, 0)    # ของเมื่อว�
 MORNING_WINDOW_END = datetime.time(5, 59, 59)     # ของวันนี้
 EVENING_WINDOW_START = datetime.time(6, 1, 0)     # ของวันนี้
 EVENING_WINDOW_END = datetime.time(17, 59, 59)    # ของวันนี้
+
+# ใช้ภาพชั่วโมงละ 1 ชุด (เช่น 01:00, 02:00, 03:00, ...)
+# เลือกชุดที่ใกล้เวลาตรงชั่วโมงที่สุด (เช่น 01:00 พอดี) ถ้าไม่มีภาพตรงชั่วโมงจะใช้ภาพที่ใกล้ที่สุด
+# แต่ต้องห่างจากเวลาตรงชั่วโมงไม่เกิน HOURLY_TOLERANCE_MINUTES นาที
+# ไม่ต้องการใช้ ให้ตั้ง HOURLY_ONLY = False (จะใช้ทุกภาพที่มีในช่วงเวลา)
+HOURLY_ONLY = True
+HOURLY_TOLERANCE_MINUTES = 30
 
 # จำกัดจำนวนชุดภาพสูงสุดที่ส่งให้ Gemini ต่อครั้ง
 # (ถ้าเกินจะเลือกกระจายเท่า ๆ กันตลอดช่วงเวลา)
@@ -441,6 +450,53 @@ def get_complete_timestamps(files, now_thailand=None, mode=None):
 
 
 # ============================================================
+# PICK ONE IMAGE SET PER HOUR
+# ============================================================
+
+def select_hourly_timestamps(timestamps, window_start, window_end):
+    """
+    เลือกภาพชั่วโมงละ 1 ชุด: สำหรับแต่ละเวลาตรงชั่วโมง (01:00, 02:00, ...)
+    ที่อยู่ในช่วงเวลาวิเคราะห์ ให้เลือกชุดภาพที่ใกล้เวลานั้นที่สุด
+    ถ้าไม่มีชุดภาพห่างไม่เกิน HOURLY_TOLERANCE_MINUTES นาที จะข้ามชั่วโมงนั้น
+    """
+    if not timestamps:
+        return []
+
+    tolerance = datetime.timedelta(minutes=HOURLY_TOLERANCE_MINUTES)
+
+    mark = window_start.replace(minute=0, second=0, microsecond=0)
+    if mark < window_start:
+        mark += datetime.timedelta(hours=1)
+
+    selected = {}
+    skipped_hours = []
+
+    while mark <= window_end:
+        best = min(
+            timestamps,
+            key=lambda item: (
+                abs(item["datetime_thailand"] - mark),
+                item["datetime_thailand"],
+            ),
+        )
+
+        if abs(best["datetime_thailand"] - mark) <= tolerance:
+            selected[best["datetime_utc"]] = best
+        else:
+            skipped_hours.append(mark.strftime("%H:%M"))
+
+        mark += datetime.timedelta(hours=1)
+
+    if skipped_hours:
+        print(
+            "ไม่มีภาพใกล้เวลาตรงชั่วโมงเหล่านี้ (ข้าม): "
+            + ", ".join(skipped_hours)
+        )
+
+    return sorted(selected.values(), key=lambda item: item["datetime_utc"])
+
+
+# ============================================================
 # DOWNLOAD IMAGE
 # ============================================================
 
@@ -632,6 +688,8 @@ def build_intro_prompt(mode, now, total_count, first_dt, last_dt):
         f"{last_dt.strftime('%d/%m/%Y %H:%M')}"
     )
 
+    cadence_text = " ชั่วโมงละ 1 ชุด" if HOURLY_ONLY else ""
+
     if mode == "morning":
         task_text = (
             "งานของคุณในรอบนี้คือ \"พยากรณ์สภาพอากาศตลอดทั้งวันนี้\" "
@@ -661,7 +719,7 @@ def build_intro_prompt(mode, now, total_count, first_dt, last_dt):
 หมายเหตุ: ภาพที่ถ่ายช่วงกลางคืน ช่อง B03 และ DNC จะมืดหรือใช้วิเคราะห์ไม่ได้ ให้ใช้ B13 และ B08 เป็นหลัก
 หากช่องใดเป็นสีดำล้วน แปลว่าไม่มีข้อมูลของช่องนั้นในเวลานั้น ห้ามตีความว่าเป็นท้องฟ้าโปร่งหรือไม่มีเมฆ
 
-ด้านล่างนี้คือชุดภาพเรียงตามลำดับเวลา (เวลาประเทศไทย):
+ด้านล่างนี้คือชุดภาพเรียงตามลำดับเวลา{cadence_text} (เวลาประเทศไทย):
 """
 
 
@@ -691,7 +749,7 @@ def build_instruction_prompt(mode, now, total_count):
 """
     else:
         body = f"""
-จากภาพถ่ายดาวเทียมทั้งหมดข้างต้น ({total_count} ชุดเวลา) โปรดวิเคราะห์เปรียบเทียบตามลำดับเวลา แล้วจัดทำรายงานพยากรณ์สภาพอากาศช่วงเช้าของวันพรุ่งนี้ (วันที่ {tomorrow_text}) โดยแบ่งเนื้อหาออกเป็น 3 ส่วนดังนี้:
+จากภาพถ่ายดาวเทียมทั้งหมดข้างต้น ({total_count} ชุดเวลา) โปรดวิเคราะห์เปรียบเทียบตามลำดับเวลา แล้วจัดทำรายงานพยากรณ์สภาพอากาศช่วงเช้าของวันพรุ่งนี้ (วันที่ {tomorrow_text} ประมาณ 06:00-11:59) โดยแบ่งเนื้อหาออกเป็น 3 ส่วนดังนี้:
 
 ส่วนที่ 1: สิ่งที่เห็นจากภาพดาวเทียมของวันนี้ (ภาพ 06:01-17:59)
 - ช่วงเช้า: สภาพและการกระจายตัวของเมฆในประเทศไทย
@@ -779,13 +837,13 @@ def send_to_discord(full_text, mode, now):
 
     if mode == "morning":
         headline = (
-            f" **พยากรณ์อากาศตลอดทั้งวันที่ {date_text}** "
+            f"🌅 **พยากรณ์อากาศตลอดทั้งวันที่ {date_text}** "
             f"(วิเคราะห์จากภาพดาวเทียม Himawari-9 รอบเช้า)"
         )
     else:
         tomorrow_text = (now + datetime.timedelta(days=1)).strftime("%d/%m/%Y")
         headline = (
-            f" **พยากรณ์อากาศช่วงเช้าวันที่ {tomorrow_text}** "
+            f"🌇 **พยากรณ์อากาศช่วงเช้าวันที่ {tomorrow_text}** "
             f"(วิเคราะห์จากภาพดาวเทียม Himawari-9 รอบเย็นของวันที่ {date_text})"
         )
 
@@ -846,6 +904,11 @@ def main():
     mode = detect_mode(now)
     print(f"โหมดการทำงาน: {MODE_TITLES[mode]}")
 
+    if not FOLDER_ID:
+        raise RuntimeError(
+            "ยังไม่ได้ตั้ง DRIVE_FOLDER_ID (เพิ่มเป็น GitHub Secret)"
+        )
+
     # --------------------------------------------------------
     # Google Drive
     # --------------------------------------------------------
@@ -878,6 +941,22 @@ def main():
         )
 
     print(f"\nพบชุดภาพสมบูรณ์: {len(timestamps)} timestamps")
+
+    # ใช้ภาพชั่วโมงละ 1 ชุด (01:00, 02:00, ...)
+    if HOURLY_ONLY:
+        window_start, window_end = get_analysis_window(mode, now)
+        timestamps = select_hourly_timestamps(
+            timestamps, window_start, window_end
+        )
+        print(f"เลือกชั่วโมงละ 1 ชุด: เหลือ {len(timestamps)} timestamps")
+
+        if not timestamps:
+            raise RuntimeError(
+                "ไม่มีชุดภาพที่ใกล้เวลาตรงชั่วโมงเลย "
+                f"(ยอมรับห่างไม่เกิน {HOURLY_TOLERANCE_MINUTES} นาที) "
+                f"ในช่วง {window_start.strftime('%d/%m/%Y %H:%M')} - "
+                f"{window_end.strftime('%d/%m/%Y %H:%M')} (เวลาไทย)"
+            )
 
     timestamps = limit_timestamps(timestamps)
     print(f"ใช้วิเคราะห์: {len(timestamps)} timestamps")
